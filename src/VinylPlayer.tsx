@@ -35,34 +35,135 @@ function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+/* ── Robust localStorage helpers with diagnostics ── */
+const STORE_KEYS = {
+  playlist: "smartisan_playlist",
+  savedPlaylists: "smartisan_saved_playlists",
+  currentIndex: "smartisan_current_index",
+  volume: "smartisan_volume",
+  playMode: "smartisan_play_mode",
+  fadeEnabled: "smartisan_fade_enabled",
+  replayGain: "smartisan_replay_gain",
+} as const;
+
 function readPersisted<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    if (raw === null) return fallback;
-    return JSON.parse(raw) as T;
-  } catch { return fallback; }
+    if (raw === null) {
+      console.log(`[Storage] key "${key}" not found, using fallback`);
+      return fallback;
+    }
+    const parsed = JSON.parse(raw) as T;
+    // Validate array types to catch corruption early
+    if (fallback instanceof Array && !Array.isArray(parsed)) {
+      console.error(`[Storage] key "${key}" expected array but got ${typeof parsed}, using fallback`);
+      return fallback;
+    }
+    console.log(`[Storage] key "${key}" loaded (${Array.isArray(parsed) ? parsed.length + " items" : typeof parsed})`);
+    return parsed;
+  } catch (err) {
+    console.error(`[Storage] key "${key}" failed to parse:`, err, "— using fallback");
+    return fallback;
+  }
 }
 
-/* ── IndexedDB file storage: persists audio file data across sessions ── */
+function persist(key: string, value: unknown): void {
+  // 1) localStorage (synchronous, immediate)
+  try {
+    const json = JSON.stringify(value);
+    localStorage.setItem(key, json);
+    if (key === STORE_KEYS.playlist || key === STORE_KEYS.savedPlaylists) {
+      localStorage.setItem(key + "_backup", json);
+    }
+  } catch (err) {
+    console.error(`[Storage] localStorage persist failed for "${key}":`, err);
+  }
+  // 2) IndexedDB (fire-and-forget, survives WebView2 origin issues)
+  saveMetaToDB(key, value);
+}
+
+/* ── Entire-state snapshot used by beforeunload ── */
+function persistAllSnapshot(
+  playlist: unknown,
+  savedPlaylists: unknown,
+  currentIndex: unknown,
+  volume: unknown,
+  playMode: unknown,
+  fadeEnabled: unknown,
+  replayGainEnabled: unknown,
+): void {
+  persist(STORE_KEYS.playlist, playlist);
+  persist(STORE_KEYS.savedPlaylists, savedPlaylists);
+  persist(STORE_KEYS.currentIndex, currentIndex);
+  persist(STORE_KEYS.volume, volume);
+  persist(STORE_KEYS.playMode, playMode);
+  persist(STORE_KEYS.fadeEnabled, fadeEnabled);
+  persist(STORE_KEYS.replayGain, replayGainEnabled);
+}
+
+/* ── IndexedDB: file data + metadata (dual persistence with localStorage) ── */
 const DB_NAME = "smartisan_player_files";
-const DB_VERSION = 1;
-const STORE_NAME = "files";
+const DB_VERSION = 2;
+const FILES_STORE = "files";
+const META_STORE = "metadata";
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => { req.result.createObjectStore(STORE_NAME, { keyPath: "id" }); };
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(FILES_STORE)) {
+        db.createObjectStore(FILES_STORE, { keyPath: "id" });
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: "key" });
+      }
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+
+/* ── IndexedDB metadata persistence (survives WebView2 localStorage unreliability) ── */
+async function saveMetaToDB(key: string, value: unknown): Promise<void> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(META_STORE, "readwrite");
+    tx.objectStore(META_STORE).put({ key, value });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (err) {
+    console.error(`[Storage] IndexedDB meta save failed for "${key}":`, err);
+  }
+}
+
+async function loadMetaFromDB(): Promise<Record<string, unknown>> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(META_STORE, "readonly");
+    const items = await new Promise<{ key: string; value: unknown }[]>((resolve, reject) => {
+      const req = tx.objectStore(META_STORE).getAll();
+      req.onsuccess = () => resolve(req.result as { key: string; value: unknown }[]);
+      req.onerror = () => reject(req.error);
+    });
+    const result: Record<string, unknown> = {};
+    for (const item of items) result[item.key] = item.value;
+    console.log(`[Storage] IndexedDB meta loaded: ${items.length} keys`);
+    return result;
+  } catch (err) {
+    console.error("[Storage] IndexedDB meta load failed:", err);
+    return {};
+  }
 }
 
 async function storeFileInDB(name: string, type: string, data: ArrayBuffer): Promise<string> {
   const db = await openDB();
   const id = generateId();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put({ id, name, data, type });
+    const tx = db.transaction(FILES_STORE, "readwrite");
+    tx.objectStore(FILES_STORE).put({ id, name, data, type });
     tx.oncomplete = () => resolve(id);
     tx.onerror = () => reject(tx.error);
   });
@@ -71,8 +172,8 @@ async function storeFileInDB(name: string, type: string, data: ArrayBuffer): Pro
 async function loadAllFilesFromDB(): Promise<Map<string, { name: string; data: ArrayBuffer; type: string }>> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const req = tx.objectStore(STORE_NAME).getAll();
+    const tx = db.transaction(FILES_STORE, "readonly");
+    const req = tx.objectStore(FILES_STORE).getAll();
     req.onsuccess = () => {
       const map = new Map<string, { name: string; data: ArrayBuffer; type: string }>();
       for (const f of req.result) map.set(f.id, { name: f.name, data: f.data, type: f.type });
@@ -87,27 +188,19 @@ function createBlobUrl(data: ArrayBuffer, type: string): string {
 }
 
 export default function VinylPlayer() {
-  /* ── One-time: purge ALL poisoned stored data ── */
-  const didPurge = useRef(false);
-  if (!didPurge.current) {
-    didPurge.current = true;
-    try { localStorage.clear(); } catch {}
-    try { indexedDB.deleteDatabase("smartisan_player_files"); } catch {}
-  }
-
   /* ── Playlist state ── */
-  const [playlist, setPlaylist] = useState<Track[]>(() => readPersisted<Track[]>("smartisan_playlist", []));
+  const [playlist, setPlaylist] = useState<Track[]>(() => readPersisted<Track[]>(STORE_KEYS.playlist, []));
   const [currentIndex, setCurrentIndex] = useState(() => {
-    const idx = readPersisted<number>("smartisan_current_index", 0);
+    const idx = readPersisted<number>(STORE_KEYS.currentIndex, 0);
     // Clamp to playlist bounds after load
-    const pl = readPersisted<Track[]>("smartisan_playlist", []);
+    const pl = readPersisted<Track[]>(STORE_KEYS.playlist, []);
     return pl.length > 0 ? Math.min(idx, pl.length - 1) : 0;
   });
   const currentTrack = playlist[currentIndex];
 
   /* ── Saved playlists ── */
   const [savedPlaylists, setSavedPlaylists] = useState<SavedPlaylist[]>(
-    () => readPersisted<SavedPlaylist[]>("smartisan_saved_playlists", []),
+    () => readPersisted<SavedPlaylist[]>(STORE_KEYS.savedPlaylists, []),
   );
   const [playlistTab, setPlaylistTab] = useState<"current" | "saved">("current");
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
@@ -129,12 +222,12 @@ export default function VinylPlayer() {
   const [isPlaylistOpen, setIsPlaylistOpen] = useState(false);
 
   /* ── Audio engine state ── */
-  const [volume, setVolume] = useState(() => readPersisted<number>("smartisan_volume", 1.0));
+  const [volume, setVolume] = useState(() => readPersisted<number>(STORE_KEYS.volume, 1.0));
   const [playMode, setPlayMode] = useState<"sequence" | "random" | "single">(
-    () => readPersisted<"sequence" | "random" | "single">("smartisan_play_mode", "sequence"),
+    () => readPersisted<"sequence" | "random" | "single">(STORE_KEYS.playMode, "sequence"),
   );
-  const [fadeEnabled, setFadeEnabled] = useState(() => readPersisted<boolean>("smartisan_fade_enabled", true));
-  const [replayGainEnabled, setReplayGainEnabled] = useState(() => readPersisted<boolean>("smartisan_replay_gain", false));
+  const [fadeEnabled, setFadeEnabled] = useState(() => readPersisted<boolean>(STORE_KEYS.fadeEnabled, true));
+  const [replayGainEnabled, setReplayGainEnabled] = useState(() => readPersisted<boolean>(STORE_KEYS.replayGain, false));
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   /* ── Refs ── */
@@ -155,41 +248,93 @@ export default function VinylPlayer() {
   useEffect(() => { currentIndexRef.current = currentIndex; }, [currentIndex]);
   useEffect(() => { volumeRef.current = volume; }, [volume]);
 
-  /* ── Rehydrate blob URLs from IndexedDB on mount (stale after app restart) ── */
+  /* Refs for beforeunload final-flush (need full content, not just primitives) */
+  const playlistRef = useRef(playlist);
+  const savedPlaylistsRef = useRef(savedPlaylists);
+  const replayGainRef = useRef(replayGainEnabled);
+  useEffect(() => { playlistRef.current = playlist; }, [playlist]);
+  useEffect(() => { savedPlaylistsRef.current = savedPlaylists; }, [savedPlaylists]);
+  useEffect(() => { replayGainRef.current = replayGainEnabled; }, [replayGainEnabled]);
+
+  /* ── Guaranteed final flush on app close ── */
+  useEffect(() => {
+    const flush = () => {
+      console.log("[Storage] beforeunload flush — persisting all state");
+      persistAllSnapshot(
+        playlistRef.current,
+        savedPlaylistsRef.current,
+        currentIndexRef.current,
+        volumeRef.current,
+        playModeRef.current,
+        fadeEnabledRef.current,
+        replayGainRef.current,
+      );
+    };
+    window.addEventListener("beforeunload", flush);
+    return () => window.removeEventListener("beforeunload", flush);
+  }, []);
+
+  /* ── Mount bootstrap: restore IndexedDB metadata + rehydrate blob URLs ── */
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
+        // Phase 1: Restore metadata from IndexedDB (survives localStorage wipe)
+        const meta = await loadMetaFromDB();
+        if (cancelled) return;
+
+        if (playlist.length === 0 && Array.isArray(meta[STORE_KEYS.playlist])) {
+          const p = meta[STORE_KEYS.playlist] as Track[];
+          if (p.length > 0) {
+            console.log(`[Storage] Restoring playlist (${p.length} tracks) from IndexedDB`);
+            setPlaylist(p);
+          }
+        }
+        if (savedPlaylists.length === 0 && Array.isArray(meta[STORE_KEYS.savedPlaylists])) {
+          const sp = meta[STORE_KEYS.savedPlaylists] as SavedPlaylist[];
+          if (sp.length > 0) {
+            console.log(`[Storage] Restoring savedPlaylists (${sp.length} playlists) from IndexedDB`);
+            setSavedPlaylists(sp);
+          }
+        }
+        if (typeof meta[STORE_KEYS.currentIndex] === "number") {
+          setCurrentIndex(meta[STORE_KEYS.currentIndex] as number);
+        }
+
+        // Phase 2: Rehydrate blob URLs from file store
         const fileMap = await loadAllFilesFromDB();
         if (cancelled || fileMap.size === 0) return;
 
-        // Rehydrate current playlist
-        const restoredPlaylist = playlist.map((t) => {
+        const currentPlaylist = playlist.length > 0 ? playlist : (Array.isArray(meta[STORE_KEYS.playlist]) ? meta[STORE_KEYS.playlist] as Track[] : []);
+        const currentSaved = savedPlaylists.length > 0 ? savedPlaylists : (Array.isArray(meta[STORE_KEYS.savedPlaylists]) ? meta[STORE_KEYS.savedPlaylists] as SavedPlaylist[] : []);
+
+        // Rehydrate playlist blob URLs
+        const restoredPlaylist = currentPlaylist.map((t: Track) => {
           if (t.fileId && fileMap.has(t.fileId)) {
             const f = fileMap.get(t.fileId)!;
             return { ...t, url: createBlobUrl(f.data, f.type) };
           }
-          return t;
+          return { ...t };
         });
-        if (restoredPlaylist.some((t, i) => t.url !== playlist[i]?.url)) {
+        if (restoredPlaylist.some((t: Track, i: number) => t.url !== currentPlaylist[i]?.url)) {
           setPlaylist(restoredPlaylist);
         }
 
-        // Rehydrate saved playlists
+        // Rehydrate savedPlaylists blob URLs
         let savedChanged = false;
-        const restoredSaved = savedPlaylists.map((sp) => {
-          const songs = sp.songs.map((t) => {
+        const restoredSaved = currentSaved.map((sp: SavedPlaylist) => {
+          const songs = sp.songs.map((t: Track) => {
             if (t.fileId && fileMap.has(t.fileId)) {
               const f = fileMap.get(t.fileId)!;
               savedChanged = true;
               return { ...t, url: createBlobUrl(f.data, f.type) };
             }
-            return t;
+            return { ...t };
           });
           return { ...sp, songs };
         });
         if (savedChanged) setSavedPlaylists(restoredSaved);
-      } catch { /* IndexedDB not available */ }
+      } catch (err) { console.error("[Storage] bootstrap failed:", err); }
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -197,31 +342,35 @@ export default function VinylPlayer() {
 
   /* ── Data Persistence: auto-sync to localStorage ── */
   useEffect(() => {
-    try { localStorage.setItem("smartisan_saved_playlists", JSON.stringify(savedPlaylists)); } catch {}
+    if (!Array.isArray(savedPlaylists)) return;
+    persist(STORE_KEYS.savedPlaylists, savedPlaylists);
   }, [savedPlaylists]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_playlist", JSON.stringify(playlist)); } catch {}
+    if (!Array.isArray(playlist)) return;
+    persist(STORE_KEYS.playlist, playlist);
   }, [playlist]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_current_index", JSON.stringify(currentIndex)); } catch {}
+    if (typeof currentIndex !== "number" || !isFinite(currentIndex)) return;
+    persist(STORE_KEYS.currentIndex, currentIndex);
   }, [currentIndex]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_volume", JSON.stringify(volume)); } catch {}
+    if (typeof volume !== "number" || !isFinite(volume)) return;
+    persist(STORE_KEYS.volume, volume);
   }, [volume]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_play_mode", JSON.stringify(playMode)); } catch {}
+    persist(STORE_KEYS.playMode, playMode);
   }, [playMode]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_fade_enabled", JSON.stringify(fadeEnabled)); } catch {}
+    persist(STORE_KEYS.fadeEnabled, fadeEnabled);
   }, [fadeEnabled]);
 
   useEffect(() => {
-    try { localStorage.setItem("smartisan_replay_gain", JSON.stringify(replayGainEnabled)); } catch {}
+    persist(STORE_KEYS.replayGain, replayGainEnabled);
   }, [replayGainEnabled]);
 
   /* ── Derived needle angle ── */
