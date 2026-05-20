@@ -15,7 +15,10 @@
       "Bash(taskkill /F /IM app.exe)",
       "Bash(taskkill /F /IM node.exe)",
       "Bash(netstat -ano)",
-      "Bash(findstr :5173)"
+      "Bash(findstr :5173)",
+      "Bash(node ./node_modules/.bin/tsc --noEmit --pretty)",
+      "Bash(node ./node_modules/typescript/bin/tsc --noEmit --pretty)",
+      "Bash(git add *)"
     ]
   }
 }

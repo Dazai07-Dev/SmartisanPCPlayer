@@ -169,39 +169,64 @@ async function storeFileInDB(name: string, type: string, data: ArrayBuffer): Pro
   });
 }
 
-async function loadAllFilesFromDB(): Promise<Map<string, { name: string; data: ArrayBuffer; type: string }>> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(FILES_STORE, "readonly");
-    const req = tx.objectStore(FILES_STORE).getAll();
-    req.onsuccess = () => {
-      const map = new Map<string, { name: string; data: ArrayBuffer; type: string }>();
-      for (const f of req.result) map.set(f.id, { name: f.name, data: f.data, type: f.type });
-      resolve(map);
-    };
-    req.onerror = () => reject(req.error);
-  });
-}
-
 function createBlobUrl(data: ArrayBuffer, type: string): string {
   return URL.createObjectURL(new Blob([data], { type: type || "audio/mpeg" }));
 }
 
+async function loadSingleFileFromDB(fileId: string): Promise<{ name: string; data: ArrayBuffer; type: string } | null> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(FILES_STORE, "readonly");
+      const req = tx.objectStore(FILES_STORE).get(fileId);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
 export default function VinylPlayer() {
   /* ── Playlist state ── */
-  const [playlist, setPlaylist] = useState<Track[]>(() => readPersisted<Track[]>(STORE_KEYS.playlist, []));
+  const [playlist, setPlaylist] = useState<Track[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORE_KEYS.playlist);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      // Blob URLs are dead after page reload — blank them, restore lazily via fileId
+      return parsed.map((t: Track) => ({ name: t.name, url: "", fileId: t.fileId }));
+    } catch {
+      return [];
+    }
+  });
   const [currentIndex, setCurrentIndex] = useState(() => {
-    const idx = readPersisted<number>(STORE_KEYS.currentIndex, 0);
-    // Clamp to playlist bounds after load
-    const pl = readPersisted<Track[]>(STORE_KEYS.playlist, []);
-    return pl.length > 0 ? Math.min(idx, pl.length - 1) : 0;
+    try {
+      const idx = JSON.parse(localStorage.getItem(STORE_KEYS.currentIndex) ?? "0");
+      return typeof idx === "number" && isFinite(idx) ? idx : 0;
+    } catch {
+      return 0;
+    }
   });
   const currentTrack = playlist[currentIndex];
 
   /* ── Saved playlists ── */
-  const [savedPlaylists, setSavedPlaylists] = useState<SavedPlaylist[]>(
-    () => readPersisted<SavedPlaylist[]>(STORE_KEYS.savedPlaylists, []),
-  );
+  const [savedPlaylists, setSavedPlaylists] = useState<SavedPlaylist[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORE_KEYS.savedPlaylists);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      // Blob URLs are dead after page reload — blank them, restore lazily via fileId
+      return parsed.map((sp: SavedPlaylist) => ({
+        ...sp,
+        songs: Array.isArray(sp.songs) ? sp.songs.map((s: Track) => ({ name: s.name, url: "", fileId: s.fileId })) : [],
+      }));
+    } catch {
+      return [];
+    }
+  });
   const [playlistTab, setPlaylistTab] = useState<"current" | "saved">("current");
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [activeMenuIndex, setActiveMenuIndex] = useState<number | null>(null);
@@ -241,6 +266,7 @@ export default function VinylPlayer() {
   const playlistLenRef = useRef(playlist.length);
   const currentIndexRef = useRef(currentIndex);
   const volumeRef = useRef(volume);
+  const restoringFileIdRef = useRef<string | undefined>(undefined);
 
   useEffect(() => { fadeEnabledRef.current = fadeEnabled; }, [fadeEnabled]);
   useEffect(() => { playModeRef.current = playMode; }, [playMode]);
@@ -301,39 +327,8 @@ export default function VinylPlayer() {
           setCurrentIndex(meta[STORE_KEYS.currentIndex] as number);
         }
 
-        // Phase 2: Rehydrate blob URLs from file store
-        const fileMap = await loadAllFilesFromDB();
-        if (cancelled || fileMap.size === 0) return;
-
-        const currentPlaylist = playlist.length > 0 ? playlist : (Array.isArray(meta[STORE_KEYS.playlist]) ? meta[STORE_KEYS.playlist] as Track[] : []);
-        const currentSaved = savedPlaylists.length > 0 ? savedPlaylists : (Array.isArray(meta[STORE_KEYS.savedPlaylists]) ? meta[STORE_KEYS.savedPlaylists] as SavedPlaylist[] : []);
-
-        // Rehydrate playlist blob URLs
-        const restoredPlaylist = currentPlaylist.map((t: Track) => {
-          if (t.fileId && fileMap.has(t.fileId)) {
-            const f = fileMap.get(t.fileId)!;
-            return { ...t, url: createBlobUrl(f.data, f.type) };
-          }
-          return { ...t };
-        });
-        if (restoredPlaylist.some((t: Track, i: number) => t.url !== currentPlaylist[i]?.url)) {
-          setPlaylist(restoredPlaylist);
-        }
-
-        // Rehydrate savedPlaylists blob URLs
-        let savedChanged = false;
-        const restoredSaved = currentSaved.map((sp: SavedPlaylist) => {
-          const songs = sp.songs.map((t: Track) => {
-            if (t.fileId && fileMap.has(t.fileId)) {
-              const f = fileMap.get(t.fileId)!;
-              savedChanged = true;
-              return { ...t, url: createBlobUrl(f.data, f.type) };
-            }
-            return { ...t };
-          });
-          return { ...sp, songs };
-        });
-        if (savedChanged) setSavedPlaylists(restoredSaved);
+        // Phase 2: Blob URLs are restored lazily when each track is played
+        // (no eager file loading — avoids slow startup from loading all IndexedDB files)
       } catch (err) { console.error("[Storage] bootstrap failed:", err); }
     })();
     return () => { cancelled = true; };
@@ -496,7 +491,7 @@ export default function VinylPlayer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* ════ Unified Audio Controller — src + play/pause in ONE effect ════ */
+  /* ════ Unified Audio Controller — src + play/pause + lazy URL restore ════ */
   const prevTrackUrlRef = useRef<string>("");
   useEffect(() => {
     const audio = audioRef.current;
@@ -506,6 +501,25 @@ export default function VinylPlayer() {
     const trackKey = currentSong.url;
     const trackChanged = trackKey !== prevTrackUrlRef.current;
     let transitionTimer: ReturnType<typeof setTimeout> | undefined;
+
+    /* --- URL stale check: lazy-restore from IndexedDB before anything else --- */
+    const fileId = currentSong.fileId;
+    const needsRestore = fileId && (!trackKey || !trackKey.startsWith("blob:"));
+    if (needsRestore) {
+      if (restoringFileIdRef.current !== fileId) {
+        restoringFileIdRef.current = fileId;
+        loadSingleFileFromDB(fileId).then((file) => {
+          restoringFileIdRef.current = undefined;
+          if (file) {
+            const blobUrl = createBlobUrl(file.data, file.type);
+            setPlaylist((prev) =>
+              prev.map((t, i) => (i === currentIndex ? { ...t, url: blobUrl } : t)),
+            );
+          }
+        });
+      }
+      return; // wait for URL restoration, effect re-runs with valid blob URL
+    }
 
     /* --- Track change: set src + reset UI --- */
     if (trackChanged) {
@@ -523,11 +537,11 @@ export default function VinylPlayer() {
 
     /* --- Play / Pause --- */
     if (isPlaying) {
-      // Only fade-in if volume is truly at 0 (fresh start), not on every re-run
-      if (fadeEnabledRef.current && audio.volume <= 0.02) {
+      // Always apply persisted volume; fade in when appropriate
+      const wasNearZero = audio.volume <= 0.02;
+      audio.volume = volumeRef.current;
+      if (fadeEnabledRef.current && (trackChanged || wasNearZero)) {
         startFadeIn(audio);
-      } else if (!fadeEnabledRef.current) {
-        audio.volume = volumeRef.current;
       }
       audio.play()?.catch((err) => {
         console.warn("播放失败:", err?.message ?? err);
